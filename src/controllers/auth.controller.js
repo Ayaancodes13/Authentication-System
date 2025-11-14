@@ -6,6 +6,7 @@ import { Session } from "../models/session.model.js";
 import { generateAccessToken,generateRefreshToken } from "../utils/token.js";
 import { sendEmail } from "../utils/sendEmail.js";
 import { htmlGenerator } from "../utils/htmlGenerator.js";
+import { setCache,getCache,deleteCache,deleteByPattern,existsCache,TTL } from "../utils/redis.js";
 import crypto from 'crypto'
 import jwt from 'jsonwebtoken'
 
@@ -56,8 +57,17 @@ const registerUser = asyncHandler(async(req,res)=>{
         throw new ApiError(500,"Session wasn't created")
     }
 
+    await setCache(`session:${session._id}`,{
+        userId: user._id.toString(),
+        refreshTokenHash,
+        revoked: false
+    },TTL.REFRESH_EXPIRY)
+
+    await setCache(`user:${user._id}`,createdUser,TTL.USER_EXPIRY)
+
     res.cookie("refreshToken",refreshToken,{...cookieBaseOptions,maxAge: 7*24*60*60*1000})
     res.cookie("accessToken",accessToken,{...cookieBaseOptions,maxAge: 15*60*1000})
+    res.cookie("sessionId",session._id.toString(),{...cookieBaseOptions,maxAge: 7*24*60*60*1000})
 
     return res
     .status(200)
@@ -77,9 +87,15 @@ const login = asyncHandler(async(req,res)=>{
     if(!user){
         throw new ApiError(404,"User not found")
     }
+    
     const isPasswordCorrect = await user.isPasswordCorrect(password)
     if(!isPasswordCorrect){
         throw new ApiError(400,"Password is incorrect")
+    }
+    
+    let cachedUser = await getCache(`user:${user._id}`)
+    if(!cachedUser){
+        cachedUser = {...user.toObject(),password: undefined}
     }
 
     const accessToken = generateAccessToken(user)
@@ -92,8 +108,21 @@ const login = asyncHandler(async(req,res)=>{
         refreshTokenHash,
     })
 
+    if(!session){
+        throw new ApiError(500,"Session wasn't created")
+    }
+
+    await setCache(`session:${session._id}`,{
+        userId: user._id.toString(),
+        refreshTokenHash,
+        revoked: false
+    },TTL.REFRESH_EXPIRY)
+
+    await setCache(`user:${user._id}`,cachedUser,TTL.USER_EXPIRY)
+
     res.cookie("refreshToken",refreshToken,{...cookieBaseOptions,maxAge: 7*24*60*60*1000})
     res.cookie("accessToken",accessToken,{...cookieBaseOptions,maxAge: 15*60*1000})
+    res.cookie("sessionId",session._id.toString(),{...cookieBaseOptions,maxAge: 7*24*60*60*1000})
 
     return res
     .status(200)
@@ -103,35 +132,27 @@ const login = asyncHandler(async(req,res)=>{
 })
 
 const logOut = asyncHandler(async(req,res)=>{
-    const refreshToken = req.cookies?.refreshToken
-    if(!refreshToken){
+    const sessionId = req.cookies?.sessionId
+    if(!sessionId){
         throw new ApiError(400,"Refresh Token missing")
     }
 
-    let decoded;
-
-    try{
-        decoded = jwt.verify(refreshToken,process.env.REFRESH_TOKEN_SECRET)
-    }catch(err){
-        throw new ApiError(400, "Invalid refresh token")
+    let session = await getCache(`session:${sessionId}`)
+    if(!session){
+        session = await Session.findById(sessionId)
     }
 
-    const userIdFromToken = decoded.userId
-    if(!userIdFromToken){
-        throw new ApiError(400,"Invalid Token")
-    }
-    const refreshTokenHash = crypto.createHash("sha256").update(refreshToken).digest("hex")
-    const session = await Session.findOne({userId:userIdFromToken,refreshTokenHash})
-
-    if(!(session && !session.revoked)){
+    if(session.revoked){
         throw new ApiError(404,"Session invalid or revoked already")
     }
 
+    await deleteCache(`session:${sessionId}`)
     session.revoked = true
-    await session.save()
+    await Session.updateOne({_id: sessionId},{revoked: true})
 
     res.clearCookie("refreshToken",{...cookieBaseOptions})
     res.clearCookie("accessToken",{...cookieBaseOptions})
+    res.clearCookie("sessionId",{...cookieBaseOptions})
 
     return res
     .status(200)
@@ -140,7 +161,15 @@ const logOut = asyncHandler(async(req,res)=>{
 
 const deleteAccount = asyncHandler(async(req,res)=>{
     const userId = req.user?._id
+
+    const sessions = Session.find({userId})
+
+    for(const session of sessions){
+        await deleteCache(`session:${session._id}`)
+    }
     await Session.deleteMany({userId: userId})
+
+    await deleteCache(`user:${userId}`)
 
     const deletedUser = await User.findByIdAndDelete(userId)
     if(!deletedUser){
@@ -149,6 +178,7 @@ const deleteAccount = asyncHandler(async(req,res)=>{
 
     res.clearCookie("refreshToken",{...cookieBaseOptions})
     res.clearCookie("accessToken",{...cookieBaseOptions})
+    res.clearCookie("sessionId",{...cookieBaseOptions})
 
     return res
     .status(200)
@@ -211,6 +241,7 @@ const resetPassword = asyncHandler(async(req,res)=>{
 
 const rotateTokens = asyncHandler(async(req,res)=>{
     const oldRefreshToken = req.cookies?.refreshToken
+    const sessionId = req.cookies?.sessionId
 
     if(!oldRefreshToken){
         throw new ApiError(400,"Refresh Token is missing")
@@ -226,26 +257,35 @@ const rotateTokens = asyncHandler(async(req,res)=>{
 
     const oldTokenHash = crypto.createHash("sha256").update(oldRefreshToken).digest("hex")
 
-    const user = await User.findById(decoded.userId)
-    const session = await Session.findOne({
-        userId: user._id,
-        refreshTokenHash: oldTokenHash
-    })
-
-    if(!(user && session)){
-        throw new ApiError(404,"Invalid token")
+    let session = await getCache(`session:${sessionId}`)
+    if(!session){
+        session = await Session.findOne({_id:sessionId,refreshTokenHash:oldTokenHash})
+        if(!session){
+            throw new ApiError(400,"Invalid Token")
+        }
     }
-
+    let user = await getCache(`user:${session.userId}`)
+    if(!user){
+        user = await User.findById(session.userId).select("-password")
+        if(!user){
+            throw new ApiError(400,"Invalid Token")
+        }
+    }
+    
     const accessToken = generateAccessToken(user)
     const newRefreshToken = generateRefreshToken(user)
-
+    
     const newTokenHash = crypto.createHash("sha256").update(newRefreshToken).digest("hex")
-
+    
     session.refreshTokenHash = newTokenHash
     await session.save()
+    
+    await setCache(`session:${sessionId}`,session,TTL.REFRESH_EXPIRY)
+    await setCache(`user:${user._id}`,user,TTL.USER_EXPIRY)
 
     res.cookie("refreshToken",newRefreshToken,{...cookieBaseOptions,maxAge: 7*24*60*60*1000})
     res.cookie("accessToken",accessToken,{...cookieBaseOptions,maxAge: 15*60*1000})
+    res.cookie("sessionId",session._id.toString(),{...cookieBaseOptions,maxAge: 7*24*60*60*1000})
 
     return res
     .status(200)
